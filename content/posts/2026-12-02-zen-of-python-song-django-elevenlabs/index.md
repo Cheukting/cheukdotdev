@@ -50,7 +50,7 @@ The app is intentionally simple: a form, a Django view, one server-side API requ
 
 ## The architecture: keep the API key on the server
 
-The browser submits the paragraph, genre, and mood to Django. Django builds a composition plan and sends it to ElevenLabs’ `POST /v1/music/stream` endpoint. After generation, the app keeps the MP3 in local memory and returns a page with an audio player and a download link.
+The browser submits the paragraph, genre, and mood to Django. Django builds a composition plan and uses the official ElevenLabs Python SDK to call its `POST /v1/music/stream` endpoint. After generation, the app keeps the MP3 in local memory and returns a page with an audio player and a download link.
 
 ```text
 Browser ── form POST ──> Django ── POST /v1/music/stream ──> ElevenLabs
@@ -58,7 +58,7 @@ Browser ── form POST ──> Django ── POST /v1/music/stream ──> Ele
    └── player / download ────┴──── cached MP3 bytes <───────────┘
 ```
 
-The `ELEVENLABS_API_KEY` belongs in the Django process’s environment, not in JavaScript or an HTML page. The server adds it to the upstream request’s `xi-api-key` header, so visitors can use the app without ever receiving the secret. Keeping the call on the backend also gives the application one place to validate input, handle provider errors, and control access to an API account that may use credits.
+The `ELEVENLABS_API_KEY` belongs in the Django process’s environment, not in JavaScript or an HTML page. The server passes it to the SDK, which sends it in the upstream request’s `xi-api-key` header, so visitors can use the app without ever receiving the secret. Keeping the call on the backend also gives the application one place to validate input, handle provider errors, and control access to an API account that may use credits.
 
 The app requests MP3 output (`mp3_44100_128`) from the streaming endpoint. One detail matters when describing the user experience: although the provider endpoint is a streaming endpoint, this implementation reads the complete response into memory before serving it to the browser. The browser then plays the finished audio from the app’s audio URL. It does not currently relay audio chunks to the player as they arrive.
 
@@ -109,30 +109,27 @@ This is not an agent-style injection with access to application tools or private
 
 ## 3. Make the server-side music request
 
-`generate_song` serializes the plan as JSON and sends it to ElevenLabs with the API key in the request header. The key can be passed explicitly by internal callers, but the normal app flow reads it from `ELEVENLABS_API_KEY`. If it is missing, the app returns a configuration error without attempting a network request.
+`generate_song` passes the composition plan to the official ElevenLabs Python SDK. The key can be passed explicitly by internal callers, but the normal app flow reads it from `ELEVENLABS_API_KEY`. If it is missing, the app returns a configuration error without attempting a network request.
 
 The request asks for audio and waits up to five minutes for the provider response. The app checks that the response contains audio and reports provider or connection failures as user-facing errors. This keeps provider-specific request handling out of the browser and gives the Django view a simple result: audio bytes and a content type.
 
-Here is the core request, simplified from `generate_song`:
+Here is the SDK call, simplified from `generate_song`:
 
 ```python
-API_URL = "https://api.elevenlabs.io/v1/music/stream?output_format=mp3_44100_128"
+from elevenlabs.client import ElevenLabs
 
-request = Request(
-    API_URL,
-    data=json.dumps(payload).encode("utf-8"),
-    headers={
-        "xi-api-key": api_key,
-        "Content-Type": "application/json",
-        "Accept": "audio/mpeg",
-    },
-    method="POST",
+client = ElevenLabs(api_key=api_key)
+audio = b"".join(
+    client.music.stream(
+        composition_plan=payload["composition_plan"],
+        model_id=payload["model_id"],
+        output_format="mp3_44100_128",
+        request_options={"timeout_in_seconds": 300},
+    )
 )
-with urlopen(request, timeout=300) as response:
-    audio = response.read()
 ```
 
-`payload` is the composition plan from the previous section. The URL targets ElevenLabs’ `/v1/music/stream` endpoint and requests MP3 output; the JSON body carries the plan, while `xi-api-key` authenticates the server-side call. Although the endpoint is named `stream`, this code reads the full response into `audio` before the app serves it to the browser.
+`payload` is the composition plan from the previous section. The SDK calls ElevenLabs’ `/v1/music/stream` endpoint and requests MP3 output. It yields audio chunks, which this app joins into `audio` before serving the complete file to the browser.
 
 In brief, `POST /v1/music/stream` generates a song from either a text prompt or a structured composition plan and returns the audio data in the response. This project sends a `music_v2_5` composition plan and asks for `mp3_44100_128` output. See ElevenLabs’ [official Stream music API reference](https://elevenlabs.io/docs/api-reference/music/stream) for the full request options and response details.
 
